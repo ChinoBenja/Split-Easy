@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import '../../services/firestore_service.dart';
 import '../widgets/person_avatar.dart';
@@ -240,7 +241,7 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
     });
 
     try {
-      await _firestoreService.createGroup(
+      final result = await _firestoreService.createGroup(
         name: _nameController.text.trim(),
         description: _descriptionController.text.trim(),
         memberNames: _members.map(
@@ -248,6 +249,40 @@ class _CreateGroupScreenState extends State<CreateGroupScreen> {
         ),
         photoBytes: _groupPhotoBytes,
         photoContentType: _groupPhotoContentType,
+      );
+      if (!mounted) return;
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) => AlertDialog(
+          title: const Text('Grupo creado'),
+          content: SelectableText(
+            result.invitationCode,
+            style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+              fontWeight: FontWeight.w800,
+              letterSpacing: 2,
+            ),
+          ),
+          actions: [
+            TextButton.icon(
+              onPressed: () async {
+                await Clipboard.setData(
+                  ClipboardData(text: result.invitationCode),
+                );
+                if (!mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(content: Text('Código copiado.')),
+                );
+              },
+              icon: const Icon(Icons.copy_rounded),
+              label: const Text('Copiar código'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(dialogContext).pop(),
+              child: const Text('Listo'),
+            ),
+          ],
+        ),
       );
       if (!mounted) return;
       Navigator.of(context).pop();

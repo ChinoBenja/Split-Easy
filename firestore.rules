@@ -19,6 +19,16 @@ service cloud.firestore {
         && get(/databases/$(database)/documents/groups/$(groupId)).data.createdBy == request.auth.uid;
     }
 
+    function canReadGroup() {
+      return isSignedIn()
+        && (
+          (resource.data.memberIds is list
+            && request.auth.uid in resource.data.memberIds)
+          || (resource.data.invitedIds is list
+            && request.auth.uid in resource.data.invitedIds)
+        );
+    }
+
     function isGroupDeletionApproved(groupId) {
       return isSignedIn()
         && exists(/databases/$(database)/documents/groups/$(groupId))
@@ -59,15 +69,41 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    match /groups/{groupId} {
-      allow list: if isSignedIn();
-      
+    match /group_invite_codes/{code} {
       allow get: if isSignedIn();
+      allow list: if false;
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasOnly(['groupId', 'groupName'])
+        && request.resource.data.groupId is string
+        && request.resource.data.groupName is string
+        && existsAfter(
+          /databases/$(database)/documents/groups/$(request.resource.data.groupId)
+        )
+        && getAfter(
+          /databases/$(database)/documents/groups/$(request.resource.data.groupId)
+        ).data.createdBy == request.auth.uid
+        && getAfter(
+          /databases/$(database)/documents/groups/$(request.resource.data.groupId)
+        ).data.invitationCode == code;
+      allow update: if false;
+      allow delete: if isSignedIn()
+        && resource.data.groupId is string
+        && canDeleteGroupData(resource.data.groupId);
+    }
+
+    match /groups/{groupId} {
+      allow get: if canReadGroup();
+      allow list: if isSignedIn()
+        && request.auth.uid in resource.data.memberIds;
+      allow list: if isSignedIn()
+        && request.auth.uid in resource.data.invitedIds;
 
       allow create: if isSignedIn()
         && request.resource.data.memberIds is list
         && request.auth.uid in request.resource.data.memberIds
-        && request.resource.data.createdBy == request.auth.uid;
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.invitationCode is string
+        && request.resource.data.invitationCode.matches('[A-HJ-NP-Z2-9]{10}');
 
       allow update: if isSignedIn()
         && (
@@ -83,6 +119,73 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys()
             .hasOnly(['invitedIds', 'memberIds', 'members']);
       }
+    }
+
+    match /groups/{groupId}/join_requests/{requestId} {
+      function isRequestOwner() {
+        return isSignedIn() && requestId == request.auth.uid;
+      }
+
+      function hasValidInvitationCode() {
+        let groupPath = /databases/$(database)/documents/groups/$(groupId);
+        return exists(groupPath)
+          && request.resource.data.inviteCode is string
+          && request.resource.data.inviteCode == get(groupPath).data.invitationCode;
+      }
+
+      function isCreatorDecision() {
+        let groupPath = /databases/$(database)/documents/groups/$(groupId);
+        let requesterId = resource.data.requesterId;
+        return isGroupCreator(groupId)
+          && resource.data.status == 'pending'
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly(['status', 'respondedAt'])
+          && request.resource.data.status in ['accepted', 'rejected']
+          && request.resource.data.respondedAt is timestamp
+          && (
+            request.resource.data.status == 'rejected'
+            || getAfter(groupPath).data.memberIds.hasAll([requesterId])
+          );
+      }
+
+      function isRequesterRetry() {
+        return isSignedIn()
+          && request.auth.uid == requestId
+          && resource.data.requesterId == request.auth.uid
+          && resource.data.status == 'rejected'
+          && request.resource.data.status == 'pending'
+          && request.resource.data.diff(resource.data).affectedKeys()
+            .hasOnly([
+              'requesterName', 'inviteCode', 'requestedAt',
+              'status', 'respondedAt'
+            ])
+          && request.resource.data.requestedAt is timestamp
+          && request.resource.data.requesterName is string
+          && request.resource.data.requesterName.size() <= 80
+          && hasValidInvitationCode();
+      }
+
+      allow get, list: if isGroupCreator(groupId) || isRequestOwner();
+      allow create: if isSignedIn()
+        && request.auth.uid == requestId
+        && request.resource.data.keys().hasAll([
+          'requesterId', 'requesterName', 'inviteCode', 'requestedAt', 'status'
+        ])
+        && request.resource.data.keys().hasOnly([
+          'requesterId', 'requesterName', 'inviteCode', 'requestedAt', 'status'
+        ])
+        && request.resource.data.requesterId == request.auth.uid
+        && request.resource.data.requesterName is string
+        && request.resource.data.requesterName.size() <= 80
+        && request.resource.data.requestedAt is timestamp
+        && request.resource.data.status == 'pending'
+        && hasValidInvitationCode()
+        && !(request.auth.uid in get(
+          /databases/$(database)/documents/groups/$(groupId)
+        ).data.memberIds);
+      allow update: if isCreatorDecision() || isRequesterRetry();
+      allow delete: if isGroupCreator(groupId)
+        || (isRequestOwner() && resource.data.status == 'pending');
     }
 
     // Subcolecciones abiertas para lectura autenticada y escritura de miembros

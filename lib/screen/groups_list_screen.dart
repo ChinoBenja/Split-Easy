@@ -423,6 +423,63 @@ class _GroupsGridScreenState extends State<_GroupsGridScreen> {
     widget.onCreateGroup();
   }
 
+  Future<void> _joinWithCode() async {
+    final controller = TextEditingController();
+    String? code;
+    try {
+      code = await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Unirse con código'),
+          content: TextField(
+            controller: controller,
+            autofocus: true,
+            maxLength: 10,
+            textCapitalization: TextCapitalization.characters,
+            decoration: const InputDecoration(
+              labelText: 'Código de invitación',
+              hintText: 'Ej. 4K8N2P7QXA',
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(),
+              child: const Text('Cancelar'),
+            ),
+            FilledButton(
+              onPressed: () =>
+                  Navigator.of(context).pop(controller.text.trim()),
+              child: const Text('Solicitar ingreso'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      controller.dispose();
+    }
+    if (code == null || code.trim().isEmpty || !mounted) return;
+
+    final user = FirebaseAuth.instance.currentUser;
+    if (user == null) return;
+    try {
+      final groupName = await _firestoreService.requestToJoinGroupByCode(
+        code: code,
+        requesterName: user.displayName ?? user.email ?? 'Usuario',
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text('Solicitud enviada al creador de "$groupName".'),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudo solicitar ingreso: $error')),
+      );
+    }
+  }
+
   void _submitSearch(String value) {
     if (value.trim().toLowerCase() == 'mygames') {
       _searchController.clear();
@@ -450,6 +507,13 @@ class _GroupsGridScreenState extends State<_GroupsGridScreen> {
         backgroundColor: const Color(0xFFEAF4FB),
         surfaceTintColor: Colors.transparent,
         title: const Text('Mis grupos'),
+        actions: [
+          IconButton(
+            tooltip: 'Unirme con un código',
+            onPressed: _joinWithCode,
+            icon: const Icon(Icons.key_rounded),
+          ),
+        ],
       ),
       body: Column(
         children: [

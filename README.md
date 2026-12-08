@@ -19,7 +19,7 @@ samples, guidance on mobile development, and a full API reference.
 ## Asistente IA gratuito (Firebase Spark + Cloudflare Workers AI)
 
 Firebase sigue gestionando el inicio de sesión. El backend del asistente usa un
-Worker de Cloudflare y el modelo `@cf/meta/llama-3.1-8b-instruct-fp8`; no hace
+Worker de Cloudflare y el modelo `@cf/zai-org/glm-4.7-flash`; no hace
 falta desplegar Cloud Functions ni configurar Firebase Blaze. La cuota gratuita
 de Workers AI es de 10.000 neuronas por día. Al agotarla, las respuestas fallan
 hasta el siguiente reinicio de la cuota; no se hace una actualización automática
@@ -49,9 +49,22 @@ a un plan de pago.
 
 El Worker valida el token de Firebase Authentication antes de aceptar mensajes,
 limita cada conversación a 12 mensajes y no almacena el historial. No recibe
-automáticamente grupos, gastos ni datos del perfil. El límite por usuario en el
-Worker es de mejor esfuerzo; no reemplaza los límites globales de cuota de
-Cloudflare.
+el historial de gastos ni los balances. Para responder sobre acciones, la app
+envía al Worker los nombres, integrantes y categorías de hasta 20 grupos, junto
+con el nombre e identificador del usuario. El asistente puede proponer crear un
+grupo o registrar un gasto, pero la app muestra los datos y exige confirmación
+antes de guardar. Si faltan datos, debe preguntarlos antes de proponer la acción.
+El límite por usuario en el Worker es de mejor esfuerzo; no reemplaza los
+límites globales de cuota de Cloudflare.
+
+Al crear un grupo se genera un código de invitación. Cualquier usuario con el
+código puede solicitar unirse; solo el creador puede aceptar o rechazar la
+solicitud. Para activar las reglas de acceso correspondientes, publica las
+reglas de Firestore después de actualizar el proyecto:
+
+```sh
+firebase deploy --only firestore:rules
+```
 
 ## Fotos de perfil sin Firebase Storage
 

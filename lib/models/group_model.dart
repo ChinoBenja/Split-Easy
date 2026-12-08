@@ -6,6 +6,7 @@ class GroupModel {
   final String name;
   final String description;
   final String createdBy;
+  final String invitationCode;
   final List<String> memberIds;
   final List<String> invitedIds;
   final Map<String, String> memberNames; // uid -> nombre visible
@@ -18,6 +19,7 @@ class GroupModel {
     required this.name,
     required this.description,
     required this.createdBy,
+    this.invitationCode = '',
     required this.memberIds,
     this.invitedIds = const [],
     required this.memberNames,
@@ -34,6 +36,7 @@ class GroupModel {
       name: _stringValue(data['name']),
       description: _stringValue(data['description']),
       createdBy: _stringValue(data['createdBy']),
+      invitationCode: _stringValue(data['invitationCode']),
       memberIds: _stringList(data['memberIds']),
       invitedIds: _stringList(data['invitedIds']),
       memberNames: _stringMap(data['memberNames']),
@@ -76,6 +79,7 @@ class GroupModel {
       'name': name,
       'description': description,
       'createdBy': createdBy,
+      'invitationCode': invitationCode,
       'memberIds': memberIds,
       'invitedIds': invitedIds,
       'memberNames': memberNames,

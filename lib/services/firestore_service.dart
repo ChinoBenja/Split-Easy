@@ -1,11 +1,14 @@
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import '../models/group_model.dart';
+import '../models/group_join_request_model.dart';
 import '../models/group_deletion_proposal_model.dart';
 import '../models/user_profile_model.dart';
 import '../models/expense_model.dart';
+import '../models/category_model.dart';
 import '../models/expense_proposal_model.dart';
 import '../models/message_model.dart';
 import '../models/balance_model.dart';
@@ -22,8 +25,12 @@ class FirestoreService {
 
   CollectionReference get _usersRef => _db.collection('users');
   CollectionReference get _groupsRef => _db.collection('groups');
+  CollectionReference get _groupInviteCodesRef =>
+      _db.collection('group_invite_codes');
   CollectionReference _expensesRef(String groupId) =>
       _groupsRef.doc(groupId).collection('expenses');
+  CollectionReference _groupJoinRequestsRef(String groupId) =>
+      _groupsRef.doc(groupId).collection('join_requests');
   CollectionReference _proposalsRef(String groupId, String expenseId) =>
       _expensesRef(groupId).doc(expenseId).collection('proposals');
   CollectionReference _messagesRef(String groupId) =>
@@ -186,6 +193,18 @@ class FirestoreService {
         .withInitialTimeout(_initialWatchTimeout, operation: 'tus grupos');
   }
 
+  Future<List<GroupModel>> getCurrentUserGroups() async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null || uid.isEmpty) {
+      throw StateError('Debes iniciar sesión para consultar tus grupos.');
+    }
+
+    final snapshot = await _groupsRef
+        .where('memberIds', arrayContains: uid)
+        .get();
+    return snapshot.docs.map((doc) => GroupModel.fromFirestore(doc)).toList();
+  }
+
   Stream<List<GroupModel>> watchPendingInvitations(String uid) {
     final authenticatedUid = _currentUidForGroupQuery(uid);
     if (authenticatedUid == null) {
@@ -212,7 +231,7 @@ class FirestoreService {
         );
   }
 
-  Future<String> createGroup({
+  Future<({String groupId, String invitationCode})> createGroup({
     required String name,
     required String description,
     required Map<String, String> memberNames,
@@ -255,8 +274,287 @@ class FirestoreService {
       groupData['photoBase64'] = base64Encode(photoBytes);
       groupData['photoContentType'] = photoContentType;
     }
-    final doc = await _groupsRef.add(groupData);
-    return doc.id;
+    final groupRef = _groupsRef.doc();
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final invitationCode = _generateInvitationCode();
+      final codeRef = _groupInviteCodesRef.doc(invitationCode);
+      try {
+        await _db.runTransaction((transaction) async {
+          final codeSnapshot = await transaction.get(codeRef);
+          if (codeSnapshot.exists) throw _InvitationCodeCollision();
+          transaction.set(groupRef, {
+            ...groupData,
+            'invitationCode': invitationCode,
+          });
+          transaction.set(codeRef, {'groupId': groupRef.id, 'groupName': name});
+        });
+        return (groupId: groupRef.id, invitationCode: invitationCode);
+      } on _InvitationCodeCollision {
+        continue;
+      }
+    }
+    throw StateError('No se pudo generar un código de invitación único.');
+  }
+
+  String _generateInvitationCode() {
+    const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    final random = Random.secure();
+    return List.generate(
+      10,
+      (_) => alphabet[random.nextInt(alphabet.length)],
+    ).join();
+  }
+
+  Future<String?> ensureGroupInvitationCode(String groupId) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null || uid.isEmpty) {
+      throw StateError('Debes iniciar sesión para ver el código.');
+    }
+
+    final groupRef = _groupsRef.doc(groupId);
+    final groupSnapshot = await groupRef.get();
+    if (!groupSnapshot.exists) throw StateError('El grupo ya no existe.');
+    final groupData = groupSnapshot.data() as Map<String, dynamic>;
+    final currentCode = groupData['invitationCode'];
+    if (currentCode is String && currentCode.isNotEmpty) {
+      return _ensureInvitationCodeIndex(groupId: groupId, uid: uid);
+    }
+    if (groupData['createdBy'] != uid) return null;
+
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final invitationCode = _generateInvitationCode();
+      final codeRef = _groupInviteCodesRef.doc(invitationCode);
+      try {
+        return await _db.runTransaction((transaction) async {
+          final latestGroup = await transaction.get(groupRef);
+          final latestData = latestGroup.data() as Map<String, dynamic>?;
+          final latestCode = latestData?['invitationCode'];
+          if (latestCode is String && latestCode.isNotEmpty) {
+            final latestCodeRef = _groupInviteCodesRef.doc(latestCode);
+            final latestIndex = await transaction.get(latestCodeRef);
+            if (latestIndex.exists) {
+              if ((latestIndex.data() as Map<String, dynamic>?)?['groupId'] !=
+                  groupId) {
+                throw StateError(
+                  'El código de invitación está asociado a otro grupo.',
+                );
+              }
+              return latestCode;
+            }
+            if (latestData?['createdBy'] != uid) {
+              throw StateError(
+                'Solo el creador puede reparar el código de invitación.',
+              );
+            }
+            final groupName = latestData?['name'] as String? ?? 'Grupo';
+            transaction.set(latestCodeRef, {
+              'groupId': groupId,
+              'groupName': groupName,
+            });
+            return latestCode;
+          }
+          final codeSnapshot = await transaction.get(codeRef);
+          if (codeSnapshot.exists) throw _InvitationCodeCollision();
+          final groupName = latestData?['name'] as String? ?? 'Grupo';
+          transaction.update(groupRef, {'invitationCode': invitationCode});
+          transaction.set(codeRef, {
+            'groupId': groupId,
+            'groupName': groupName,
+          });
+          return invitationCode;
+        });
+      } on _InvitationCodeCollision {
+        continue;
+      }
+    }
+    throw StateError('No se pudo generar un código de invitación único.');
+  }
+
+  Future<String> _ensureInvitationCodeIndex({
+    required String groupId,
+    required String uid,
+  }) {
+    final groupRef = _groupsRef.doc(groupId);
+    return _db.runTransaction((transaction) async {
+      final groupSnapshot = await transaction.get(groupRef);
+      if (!groupSnapshot.exists) throw StateError('El grupo ya no existe.');
+      final groupData = groupSnapshot.data() as Map<String, dynamic>;
+      final code = groupData['invitationCode'];
+      if (code is! String || code.isEmpty) {
+        throw StateError('El grupo no tiene un código de invitación válido.');
+      }
+
+      final codeRef = _groupInviteCodesRef.doc(code);
+      final codeSnapshot = await transaction.get(codeRef);
+      if (codeSnapshot.exists) {
+        final indexedGroupId =
+            (codeSnapshot.data() as Map<String, dynamic>?)?['groupId'];
+        if (indexedGroupId != groupId) {
+          throw StateError(
+            'El código de invitación está asociado a otro grupo.',
+          );
+        }
+        return code;
+      }
+      if (groupData['createdBy'] != uid) {
+        throw StateError(
+          'El código no está listo. Pídele al creador que abra esta pantalla.',
+        );
+      }
+      transaction.set(codeRef, {
+        'groupId': groupId,
+        'groupName': groupData['name'] is String ? groupData['name'] : 'Grupo',
+      });
+      return code;
+    });
+  }
+
+  Future<String> requestToJoinGroupByCode({
+    required String code,
+    required String requesterName,
+  }) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null || uid.isEmpty) {
+      throw StateError('Inicia sesión para solicitar unirte a un grupo.');
+    }
+    final normalizedCode = code.trim().toUpperCase();
+    if (!RegExp(r'^[A-HJ-NP-Z2-9]{10}$').hasMatch(normalizedCode)) {
+      throw StateError('El código de invitación no es válido.');
+    }
+
+    final codeSnapshot = await _groupInviteCodesRef.doc(normalizedCode).get();
+    if (!codeSnapshot.exists) {
+      throw StateError('No encontramos un grupo con ese código.');
+    }
+    final codeData = codeSnapshot.data() as Map<String, dynamic>;
+    final groupId = codeData['groupId'];
+    if (groupId is! String || groupId.isEmpty) {
+      throw StateError('El código de invitación no es válido.');
+    }
+
+    final userGroups = await _groupsRef
+        .where('memberIds', arrayContains: uid)
+        .get();
+    if (userGroups.docs.any((doc) => doc.id == groupId)) {
+      throw StateError('Ya perteneces a ese grupo.');
+    }
+
+    final requestRef = _groupJoinRequestsRef(groupId).doc(uid);
+    final existingRequest = await requestRef.get();
+    final existingStatus =
+        (existingRequest.data() as Map<String, dynamic>?)?['status'];
+    if (existingStatus == 'pending') {
+      throw StateError('Ya tienes una solicitud pendiente para ese grupo.');
+    }
+    if (existingStatus == 'accepted') {
+      throw StateError('El creador ya aceptó tu solicitud.');
+    }
+
+    final normalizedRequesterName = requesterName.trim();
+    final requestData = {
+      'requesterId': uid,
+      'requesterName': normalizedRequesterName.isEmpty
+          ? 'Usuario'
+          : normalizedRequesterName.substring(
+              0,
+              normalizedRequesterName.length > 80
+                  ? 80
+                  : normalizedRequesterName.length,
+            ),
+      'inviteCode': normalizedCode,
+      'requestedAt': Timestamp.now(),
+      'status': 'pending',
+    };
+    if (existingRequest.exists) {
+      await requestRef.update({
+        ...requestData,
+        'respondedAt': FieldValue.delete(),
+      });
+    } else {
+      await requestRef.set(requestData);
+    }
+
+    final groupName = codeData['groupName'];
+    return groupName is String && groupName.trim().isNotEmpty
+        ? groupName
+        : 'el grupo';
+  }
+
+  Stream<List<GroupJoinRequest>> watchPendingGroupJoinRequests(String groupId) {
+    return _groupJoinRequestsRef(
+      groupId,
+    ).where('status', isEqualTo: 'pending').snapshots().map((snapshot) {
+      final requests = snapshot.docs
+          .map((doc) => GroupJoinRequest.fromFirestore(doc))
+          .toList();
+      requests.sort((a, b) => a.requestedAt.compareTo(b.requestedAt));
+      return requests;
+    });
+  }
+
+  Future<void> respondToGroupJoinRequest({
+    required String groupId,
+    required String requesterId,
+    required bool accept,
+  }) async {
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null || uid.isEmpty) {
+      throw StateError('Inicia sesión para responder solicitudes.');
+    }
+
+    final groupRef = _groupsRef.doc(groupId);
+    final requestRef = _groupJoinRequestsRef(groupId).doc(requesterId);
+    await _db.runTransaction((transaction) async {
+      final groupSnapshot = await transaction.get(groupRef);
+      final requestSnapshot = await transaction.get(requestRef);
+      if (!groupSnapshot.exists || !requestSnapshot.exists) {
+        throw StateError('La solicitud ya no está disponible.');
+      }
+
+      final groupData = groupSnapshot.data() as Map<String, dynamic>;
+      final requestData = requestSnapshot.data() as Map<String, dynamic>;
+      if (groupData['createdBy'] != uid) {
+        throw StateError('Solo el creador puede gestionar solicitudes.');
+      }
+      if (requestData['status'] != 'pending' ||
+          requestData['requesterId'] != requesterId ||
+          requestData['inviteCode'] != groupData['invitationCode']) {
+        throw StateError('La solicitud ya no está pendiente.');
+      }
+
+      final newStatus = accept ? 'accepted' : 'rejected';
+      if (accept) {
+        final memberIds = List<String>.from(
+          groupData['memberIds'] ?? const <String>[],
+        );
+        final members = List<String>.from(
+          groupData['members'] ?? const <String>[],
+        );
+        final memberNames = <String, String>{};
+        final rawMemberNames = groupData['memberNames'];
+        if (rawMemberNames is Map) {
+          for (final entry in rawMemberNames.entries) {
+            if (entry.key is String && entry.value is String) {
+              memberNames[entry.key as String] = entry.value as String;
+            }
+          }
+        }
+        final requesterName =
+            requestData['requesterName'] as String? ?? 'Usuario';
+        if (!memberIds.contains(requesterId)) memberIds.add(requesterId);
+        if (!members.contains(requesterId)) members.add(requesterId);
+        memberNames[requesterId] = requesterName;
+        transaction.update(groupRef, {
+          'memberIds': memberIds,
+          'members': members,
+          'memberNames': memberNames,
+        });
+      }
+      transaction.update(requestRef, {
+        'status': newStatus,
+        'respondedAt': Timestamp.now(),
+      });
+    });
   }
 
   Future<void> deleteGroup({required String groupId}) async {
@@ -281,6 +579,9 @@ class FirestoreService {
 
   Future<void> _deleteGroupData(String groupId) async {
     final groupRef = _groupsRef.doc(groupId);
+    final groupSnapshot = await groupRef.get();
+    final groupData = groupSnapshot.data() as Map<String, dynamic>?;
+    final invitationCode = groupData?['invitationCode'];
     while (true) {
       final expenses = await _expensesRef(groupId).limit(500).get();
       if (expenses.docs.isEmpty) break;
@@ -298,6 +599,10 @@ class FirestoreService {
     await _deleteCollectionInBatches(_settlementsRef(groupId));
     await _deleteCollectionInBatches(_settlementReceiptsRef(groupId));
     await _deleteCollectionInBatches(_groupDeletionProposalsRef(groupId));
+    await _deleteCollectionInBatches(_groupJoinRequestsRef(groupId));
+    if (invitationCode is String && invitationCode.isNotEmpty) {
+      await _groupInviteCodesRef.doc(invitationCode).delete();
+    }
     await groupRef.delete();
   }
 
@@ -631,27 +936,143 @@ class FirestoreService {
     required String createdBy,
     required String createdByName,
   }) async {
-    final doc = await _expensesRef(groupId).add({
-      'description': description,
-      'amount': amount,
-      'category': category,
-      'payments': payments,
-      'payerNames': payerNames,
-      'participantShares': participantShares,
-      'splitMode': splitMode,
-      'date': Timestamp.fromDate(date),
-      'createdAt': Timestamp.now(),
-      'settledParticipantIds': <String>[],
-      'pendingSettlementIds': <String>[],
-    });
+    final expenseRef = _expensesRef(groupId).doc();
+    final historyRef = _historyRef(groupId).doc();
+    final createdAt = Timestamp.now();
+    final batch = _db.batch()
+      ..set(expenseRef, {
+        'description': description,
+        'amount': amount,
+        'category': category,
+        'payments': payments,
+        'payerNames': payerNames,
+        'participantShares': participantShares,
+        'splitMode': splitMode,
+        'date': Timestamp.fromDate(date),
+        'createdAt': createdAt,
+        'settledParticipantIds': <String>[],
+        'pendingSettlementIds': <String>[],
+      })
+      ..set(historyRef, {
+        'expenseId': expenseRef.id,
+        'expenseDescription': description,
+        'action': 'created',
+        'performedBy': createdBy,
+        'performedByName': createdByName,
+        'details': null,
+        'createdAt': createdAt,
+      });
+    await batch.commit();
+  }
 
-    await _logHistory(
+  Future<void> addAssistantExpense({
+    required String groupId,
+    required String description,
+    required double amount,
+    required String category,
+    required String payerId,
+    required List<String> participantIds,
+    required String splitMode,
+    required Map<String, double> participantShares,
+    required DateTime date,
+  }) async {
+    final user = FirebaseAuth.instance.currentUser;
+    final currentUid = user?.uid;
+    if (currentUid == null || currentUid.isEmpty) {
+      throw StateError('Inicia sesión para registrar un gasto.');
+    }
+    if (!amount.isFinite || amount <= 0 || amount > 1_000_000_000) {
+      throw StateError('El monto del gasto no es válido.');
+    }
+    final normalizedDescription = description.trim();
+    if (normalizedDescription.isEmpty || normalizedDescription.length > 120) {
+      throw StateError('La descripción del gasto no es válida.');
+    }
+
+    final groupSnapshot = await _groupsRef.doc(groupId).get();
+    if (!groupSnapshot.exists) throw StateError('El grupo ya no existe.');
+    final groupData = groupSnapshot.data() as Map<String, dynamic>;
+    final rawMemberIds = groupData['memberIds'];
+    if (rawMemberIds is! List || rawMemberIds.any((id) => id is! String)) {
+      throw StateError('Los integrantes del grupo no son válidos.');
+    }
+    final memberIds = List<String>.from(rawMemberIds);
+    if (!memberIds.contains(currentUid)) {
+      throw StateError('Solo un integrante puede registrar gastos.');
+    }
+    if (!memberIds.contains(payerId)) {
+      throw StateError('El pagador debe pertenecer al grupo.');
+    }
+
+    final participants = participantIds.toSet();
+    if (participants.isEmpty ||
+        participants.length != participantIds.length ||
+        !memberIds.toSet().containsAll(participants)) {
+      throw StateError('Selecciona integrantes válidos para dividir el gasto.');
+    }
+
+    final customCategories = groupData['customCategories'];
+    final validCategory =
+        defaultCategories.any((item) => item.name == category) ||
+        (customCategories is Iterable && customCategories.contains(category));
+    if (!validCategory) {
+      throw StateError('La categoría no pertenece a este grupo.');
+    }
+
+    late final Map<String, double> shares;
+    if (splitMode == 'equal') {
+      final share = amount / participants.length;
+      shares = {for (final id in participants) id: share};
+    } else if (splitMode == 'amounts' || splitMode == 'percentages') {
+      if (participantShares.keys.toSet().difference(participants).isNotEmpty ||
+          participantShares.length != participants.length ||
+          participantShares.values.any(
+            (value) => !value.isFinite || value < 0,
+          )) {
+        throw StateError('La división del gasto no es válida.');
+      }
+      final shareTotal = participantShares.values.fold<double>(
+        0,
+        (total, value) => total + value,
+      );
+      final expectedTotal = splitMode == 'percentages' ? 100.0 : amount;
+      if ((shareTotal - expectedTotal).abs() > 0.01) {
+        throw StateError(
+          splitMode == 'percentages'
+              ? 'Los porcentajes deben sumar 100%.'
+              : 'Los montos asignados deben sumar el total.',
+        );
+      }
+      shares = splitMode == 'percentages'
+          ? {
+              for (final entry in participantShares.entries)
+                entry.key: amount * entry.value / 100,
+            }
+          : Map<String, double>.from(participantShares);
+    } else {
+      throw StateError('El tipo de división no es válido.');
+    }
+
+    final rawMemberNames = groupData['memberNames'];
+    final memberNames = rawMemberNames is Map
+        ? {
+            for (final entry in rawMemberNames.entries)
+              if (entry.key is String && entry.value is String)
+                entry.key as String: entry.value as String,
+          }
+        : <String, String>{};
+    await addExpense(
       groupId: groupId,
-      expenseId: doc.id,
-      expenseDescription: description,
-      action: 'created',
-      performedBy: createdBy,
-      performedByName: createdByName,
+      description: normalizedDescription,
+      amount: amount,
+      category: category,
+      payments: {payerId: amount},
+      payerNames: {payerId: memberNames[payerId] ?? 'Usuario'},
+      participantShares: shares,
+      splitMode: splitMode,
+      date: date,
+      createdBy: currentUid,
+      createdByName: memberNames[currentUid] ?? user?.displayName ?? 'Usuario',
     );
   }
 
@@ -1486,3 +1907,5 @@ class FirestoreService {
     return transactions;
   }
 }
+
+class _InvitationCodeCollision implements Exception {}

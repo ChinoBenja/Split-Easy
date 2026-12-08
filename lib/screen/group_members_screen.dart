@@ -1,6 +1,9 @@
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import 'package:share_plus/share_plus.dart';
 import '../../models/group_model.dart';
+import '../../models/group_join_request_model.dart';
 import '../../models/user_profile_model.dart';
 import '../../services/firestore_service.dart';
 import '../widgets/main_navigation_bar.dart';
@@ -22,13 +25,22 @@ class GroupMembersScreen extends StatefulWidget {
 
 class _GroupMembersScreenState extends State<GroupMembersScreen> {
   final _firestoreService = FirestoreService();
+  late List<String> _memberIds;
+  late Map<String, String> _memberNames;
   late Future<Map<String, UserProfile>> _profilesFuture;
+  late Future<String?> _inviteCodeFuture;
   Future<String?>? _userPhotoFuture;
+  final Set<String> _respondingRequestIds = {};
 
   @override
   void initState() {
     super.initState();
+    _memberIds = List<String>.from(widget.group.memberIds);
+    _memberNames = Map<String, String>.from(widget.group.memberNames);
     _loadProfiles();
+    _inviteCodeFuture = _firestoreService.ensureGroupInvitationCode(
+      widget.group.id,
+    );
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid != null) {
       _userPhotoFuture = _firestoreService.getUserPhoto(uid);
@@ -36,11 +48,67 @@ class _GroupMembersScreenState extends State<GroupMembersScreen> {
   }
 
   void _loadProfiles() {
-    _profilesFuture = _firestoreService.getUserProfiles(widget.group.memberIds);
+    _profilesFuture = _firestoreService.getUserProfiles(_memberIds);
   }
 
   void _retry() {
     setState(_loadProfiles);
+  }
+
+  Future<void> _copyInvitationCode(String code) async {
+    await Clipboard.setData(ClipboardData(text: code));
+    if (!mounted) return;
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(const SnackBar(content: Text('Código copiado.')));
+  }
+
+  Future<void> _shareInvitationCode(String code) {
+    return Share.share(
+      'Únete al grupo "${widget.group.name}" de SplitEasy con este código: $code',
+    );
+  }
+
+  Future<void> _respondToRequest(
+    GroupJoinRequest request, {
+    required bool accept,
+  }) async {
+    if (!_respondingRequestIds.add(request.requesterId)) return;
+    setState(() {});
+    try {
+      await _firestoreService.respondToGroupJoinRequest(
+        groupId: widget.group.id,
+        requesterId: request.requesterId,
+        accept: accept,
+      );
+      if (!mounted) return;
+      if (accept) {
+        setState(() {
+          if (!_memberIds.contains(request.requesterId)) {
+            _memberIds.add(request.requesterId);
+          }
+          _memberNames[request.requesterId] = request.requesterName;
+          _profilesFuture = _firestoreService.getUserProfiles(_memberIds);
+        });
+      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            accept
+                ? '${request.requesterName} se unió al grupo.'
+                : 'Solicitud de ${request.requesterName} rechazada.',
+          ),
+        ),
+      );
+    } catch (error) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('No se pudo responder a la solicitud: $error')),
+      );
+    } finally {
+      _respondingRequestIds.remove(request.requesterId);
+      if (mounted) setState(() {});
+    }
   }
 
   @override
@@ -124,7 +192,7 @@ class _GroupMembersScreenState extends State<GroupMembersScreen> {
               }
 
               final profiles = snapshot.data!;
-              if (widget.group.memberIds.isEmpty) {
+              if (_memberIds.isEmpty) {
                 return _MembersStateCard(
                   icon: Icons.groups_outlined,
                   title: 'Aún no hay integrantes',
@@ -137,8 +205,25 @@ class _GroupMembersScreenState extends State<GroupMembersScreen> {
                 children: [
                   _MembersHeader(
                     groupName: widget.group.name,
-                    memberCount: widget.group.memberIds.length,
+                    memberCount: _memberIds.length,
                   ),
+                  const SizedBox(height: 16),
+                  _GroupInvitationCodeCard(
+                    codeFuture: _inviteCodeFuture,
+                    onCopy: _copyInvitationCode,
+                    onShare: _shareInvitationCode,
+                  ),
+                  if (FirebaseAuth.instance.currentUser?.uid ==
+                      widget.group.createdBy) ...[
+                    const SizedBox(height: 22),
+                    _JoinRequestsSection(
+                      stream: _firestoreService.watchPendingGroupJoinRequests(
+                        widget.group.id,
+                      ),
+                      respondingIds: _respondingRequestIds,
+                      onRespond: _respondToRequest,
+                    ),
+                  ],
                   const SizedBox(height: 22),
                   Row(
                     children: [
@@ -179,11 +264,11 @@ class _GroupMembersScreenState extends State<GroupMembersScreen> {
                     ],
                   ),
                   const SizedBox(height: 13),
-                  ...widget.group.memberIds.map((uid) {
+                  ..._memberIds.map((uid) {
                     final profile = profiles[uid];
                     final profileName = profile?.name.trim();
                     final fallbackName =
-                        widget.group.memberNames[uid]?.trim() ?? '';
+                        _memberNames[uid]?.trim() ?? '';
                     final name = profileName?.isNotEmpty == true
                         ? profileName!
                         : fallbackName.isNotEmpty
@@ -243,6 +328,186 @@ class _GroupMembersScreenState extends State<GroupMembersScreen> {
     return Navigator.of(
       context,
     ).push(MaterialPageRoute<void>(builder: (_) => screen));
+  }
+}
+
+class _GroupInvitationCodeCard extends StatelessWidget {
+  const _GroupInvitationCodeCard({
+    required this.codeFuture,
+    required this.onCopy,
+    required this.onShare,
+  });
+
+  final Future<String?> codeFuture;
+  final Future<void> Function(String) onCopy;
+  final Future<void> Function(String) onShare;
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      color: Colors.white,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: FutureBuilder<String?>(
+          future: codeFuture,
+          builder: (context, snapshot) {
+            if (snapshot.hasError) {
+              return const Text('No se pudo cargar el código de invitación.');
+            }
+            if (snapshot.connectionState != ConnectionState.done) {
+              return const LinearProgressIndicator();
+            }
+            final code = snapshot.data;
+            if (code == null || code.isEmpty) {
+              return const Text(
+                'El creador debe abrir esta pantalla para generar el código '
+                'de invitación de este grupo.',
+              );
+            }
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Código de invitación',
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    color: const Color(0xFF173B75),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                SelectableText(
+                  code,
+                  style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                    letterSpacing: 2,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Compártelo para que otras personas soliciten unirse. '
+                  'El creador tendrá que aprobar cada solicitud.',
+                ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    TextButton.icon(
+                      onPressed: () => onCopy(code),
+                      icon: const Icon(Icons.copy_rounded),
+                      label: const Text('Copiar'),
+                    ),
+                    TextButton.icon(
+                      onPressed: () => onShare(code),
+                      icon: const Icon(Icons.share_rounded),
+                      label: const Text('Compartir'),
+                    ),
+                  ],
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    );
+  }
+}
+
+class _JoinRequestsSection extends StatelessWidget {
+  const _JoinRequestsSection({
+    required this.stream,
+    required this.respondingIds,
+    required this.onRespond,
+  });
+
+  final Stream<List<GroupJoinRequest>> stream;
+  final Set<String> respondingIds;
+  final Future<void> Function(GroupJoinRequest, {required bool accept})
+  onRespond;
+
+  @override
+  Widget build(BuildContext context) {
+    return StreamBuilder<List<GroupJoinRequest>>(
+      stream: stream,
+      builder: (context, snapshot) {
+        final theme = Theme.of(context);
+        final colors = theme.colorScheme;
+        if (snapshot.hasError) {
+          return Card(
+            color: colors.errorContainer,
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Text(
+                'No se pudieron cargar las solicitudes: ${snapshot.error}',
+                style: TextStyle(color: colors.onErrorContainer),
+              ),
+            ),
+          );
+        }
+        if (!snapshot.hasData) {
+          return const LinearProgressIndicator();
+        }
+
+        final requests = snapshot.data!;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Solicitudes para unirse',
+              style: theme.textTheme.titleMedium?.copyWith(
+                color: const Color(0xFF173B75),
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 10),
+            if (requests.isEmpty)
+              const Text('No hay solicitudes pendientes.')
+            else
+              ...requests.map((request) {
+                final isResponding = respondingIds.contains(
+                  request.requesterId,
+                );
+                return Card(
+                  color: Colors.white,
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          request.requesterName,
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        if (isResponding)
+                          const LinearProgressIndicator()
+                        else
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: [
+                              TextButton(
+                                onPressed: () =>
+                                    onRespond(request, accept: false),
+                                child: const Text('Rechazar'),
+                              ),
+                              const SizedBox(width: 8),
+                              FilledButton(
+                                onPressed: () =>
+                                    onRespond(request, accept: true),
+                                child: const Text('Aceptar'),
+                              ),
+                            ],
+                          ),
+                      ],
+                    ),
+                  ),
+                );
+              }),
+          ],
+        );
+      },
+    );
   }
 }
 

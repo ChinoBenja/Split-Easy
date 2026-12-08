@@ -10,7 +10,10 @@ class AssistantService {
     defaultValue: 'https://spliteasy-assistant.benjahuang200437.workers.dev',
   );
 
-  Future<String> sendMessage(List<Map<String, String>> messages) async {
+  Future<AssistantReply> sendMessage(
+    List<Map<String, String>> messages, {
+    required Map<String, dynamic> context,
+  }) async {
     if (_workerUrl.isEmpty) {
       throw const AssistantServiceException('not-configured');
     }
@@ -37,7 +40,7 @@ class AssistantService {
             'Authorization': 'Bearer $token',
             'Content-Type': 'application/json',
           },
-          body: jsonEncode({'messages': messages}),
+          body: jsonEncode({'messages': messages, 'context': context}),
         )
         .timeout(const Duration(seconds: 60));
 
@@ -53,10 +56,29 @@ class AssistantService {
       throw const FormatException('Respuesta inválida del asistente.');
     }
     final reply = data['reply'];
-    if (reply is! String || reply.trim().isEmpty) {
+    final actionData = data['action'];
+    AssistantAction? action;
+    if (actionData != null) {
+      if (actionData is! Map<String, dynamic> ||
+          actionData['type'] is! String ||
+          actionData['arguments'] is! Map<String, dynamic> ||
+          !const {'create_group', 'add_expense'}.contains(actionData['type'])) {
+        throw const FormatException('La acción del asistente no es válida.');
+      }
+      action = AssistantAction(
+        type: actionData['type'] as String,
+        arguments: Map<String, dynamic>.from(
+          actionData['arguments'] as Map<String, dynamic>,
+        ),
+      );
+    }
+    if ((reply is! String || reply.trim().isEmpty) && action == null) {
       throw const FormatException('El asistente devolvió una respuesta vacía.');
     }
-    return reply.trim();
+    return AssistantReply(
+      text: reply is String ? reply.trim() : '',
+      action: action,
+    );
   }
 
   String? _readErrorCode(String body) {
@@ -86,4 +108,18 @@ class AssistantServiceException implements Exception {
   const AssistantServiceException(this.code);
 
   final String code;
+}
+
+class AssistantReply {
+  const AssistantReply({required this.text, this.action});
+
+  final String text;
+  final AssistantAction? action;
+}
+
+class AssistantAction {
+  const AssistantAction({required this.type, required this.arguments});
+
+  final String type;
+  final Map<String, dynamic> arguments;
 }

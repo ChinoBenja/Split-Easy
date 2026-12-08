@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isRateLimited, validateMessages } from "../src/index.js";
+import {
+  isRateLimited,
+  parseAssistantResult,
+  validateMessages,
+} from "../src/index.js";
 
 test("accepts a user conversation with assistant history", () => {
   const messages = validateMessages([
@@ -11,7 +15,7 @@ test("accepts a user conversation with assistant history", () => {
 
   assert.deepEqual(messages, [
     { role: "user", content: "¿Cómo repartimos la cuenta?" },
-    { role: "model", content: "Puedo ayudarte." },
+    { role: "assistant", content: "Puedo ayudarte." },
     { role: "user", content: "Somos tres." },
   ]);
 });
@@ -29,6 +33,55 @@ test("rejects malformed or oversized conversation history", () => {
       { role: "user", text: "hola" },
       { role: "model", text: "respuesta" },
     ]),
+  );
+});
+
+test("parses Workers AI text and supported action responses", () => {
+  assert.deepEqual(
+    parseAssistantResult({
+      choices: [{ message: { content: "¡Claro, te ayudo!" } }],
+    }),
+    { reply: "¡Claro, te ayudo!", action: null },
+  );
+  assert.deepEqual(
+    parseAssistantResult({
+      choices: [
+        {
+          message: {
+            content: "",
+            tool_calls: [
+              {
+                function: {
+                  name: "create_group",
+                  arguments: '{"name":"Viaje","description":"Verano"}',
+                },
+              },
+            ],
+          },
+        },
+      ],
+    }),
+    {
+      reply: "",
+      action: {
+        type: "create_group",
+        arguments: { name: "Viaje", description: "Verano" },
+      },
+    },
+  );
+  assert.equal(
+    parseAssistantResult({
+      choices: [
+        {
+          message: {
+            tool_calls: [
+              { function: { name: "delete_group", arguments: "{}" } },
+            ],
+          },
+        },
+      ],
+    }),
+    null,
   );
 });
 
